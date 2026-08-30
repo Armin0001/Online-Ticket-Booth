@@ -19,6 +19,16 @@ const BASE = process.argv[2] ?? 'http://localhost:3100'
 const OUT = 'screenshots'
 mkdirSync(OUT, { recursive: true })
 
+/**
+ * A fresh address per run.
+ *
+ * The suite asserts that a second order from the same address is refused, so a
+ * hard-coded email makes the script pass exactly once against any store that
+ * persists - the in-process driver forgets between runs and hid this, Redis
+ * does not.
+ */
+const BUYER_EMAIL = 'marta+' + Date.now().toString(36) + '@posteo.de'
+
 const results = []
 function check(name, passed, detail = '') {
   results.push({ name, passed, detail })
@@ -265,7 +275,7 @@ try {
 
     // A declined card first: the action must report it against the card field.
     await page.fill('#name', 'Marta Ihlenfeldt')
-    await page.fill('#email', 'm.ihlenfeldt@posteo.de')
+    await page.fill('#email', BUYER_EMAIL)
     await page.fill('#card', '4000000000000002')
     await page.fill('#expiry', '09 / 29')
     await page.fill('#cvc', '123')
@@ -285,7 +295,16 @@ try {
     // Now a card that works.
     await page.fill('#card', '4242424242424242')
     await page.click('.checkout__submit button[type="submit"]')
-    await page.waitForSelector('.ticket__kicker', { timeout: 20000 })
+
+    // Wait for the confirmed order, not for `.ticket__kicker` - the Suspense
+    // fallback renders that same class with "CONFIRMING…" in it, so waiting on
+    // the selector matches the skeleton and reads the page too early. On the
+    // in-process store the order resolved fast enough to hide that; against
+    // Redis the extra round trip exposed it.
+    await page.waitForFunction(
+      () => /CONFIRMED/.test(document.body.textContent ?? ''),
+      { timeout: 20000 },
+    )
 
     const done = await page.textContent('body')
     check('payment completes and lands on the confirmation', /CONFIRMED/.test(done))
@@ -300,11 +319,13 @@ try {
 
     // Read-your-writes: reloading the confirmation must not miss.
     await page.reload()
-    await page.waitForSelector('.ticket__kicker', { timeout: 10000 })
-    check(
-      'reloading the confirmation still finds the order',
-      /CONFIRMED/.test((await page.textContent('body')) ?? ''),
-    )
+    const stillThere = await page
+      .waitForFunction(() => /CONFIRMED/.test(document.body.textContent ?? ''), {
+        timeout: 10000,
+      })
+      .then(() => true)
+      .catch(() => false)
+    check('reloading the confirmation still finds the order', stillThere)
 
     // And the seat is now sold for everyone.
     const other = await browser.newContext({ viewport: { width: 1440, height: 1024 } })
@@ -340,7 +361,7 @@ try {
     await dupPage.goto(BASE + '/events/kaveh-mirzaei-quartet/checkout')
     await dupPage.waitForSelector('.checkout__h1', { timeout: 8000 })
     await dupPage.fill('#name', 'Marta Ihlenfeldt')
-    await dupPage.fill('#email', 'm.ihlenfeldt@posteo.de')
+    await dupPage.fill('#email', BUYER_EMAIL)
     await dupPage.fill('#card', '4242424242424242')
     await dupPage.fill('#expiry', '09 / 29')
     await dupPage.fill('#cvc', '123')

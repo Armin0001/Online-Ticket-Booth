@@ -4,6 +4,8 @@ Live seat selection for a fictional 412-seat theatre. Three shows, real holds
 that expire, and a seat map that updates in every open tab the moment somebody
 takes a seat.
 
+**[Live demo →](https://online-ticket-booth.vercel.app)**
+
 ![The seat map](screenshots/03-seatmap-live.png)
 
 ```bash
@@ -229,6 +231,19 @@ file can fix it, which is the point at which you need the other driver.
 section into a Lua script, which Redis runs atomically against a keyspace every
 instance shares. Set `REDIS_URL` and it takes over.
 
+It is held to the same contract as the in-process driver and verified against
+real servers — local Redis 7 and a hosted Redis 8 — not just written and hoped
+over. Both the unit contract and the full 45-check browser suite pass with the
+app running on it, and the seat state, holds, orders and version counter all
+live in Redis rather than in the process:
+
+```
+sold seats:      247
+live hold keys:  35
+orders stored:   5
+version counter: 19
+```
+
 Two details I'd defend in a review:
 
 - **`SET NX PX` on its own isn't enough.** It's the right primitive for *one*
@@ -240,6 +255,14 @@ Two details I'd defend in a review:
   multi-key script is legal under Redis Cluster. Each seat's hold key is passed
   in `KEYS` rather than built inside the script, which makes it correct under
   Cluster's rules rather than merely working on a single node.
+- **A hold costs two round trips, not five.** Claiming a seat used to be an
+  `EVAL`, then an `INCR`, a `PUBLISH`, an `SMEMBERS` and a `GET`, one after the
+  other. Against a hosted instance at ~50ms that is a quarter of a second of
+  waiting on the path a buyer takes every single click. The tail is now one
+  pipeline, and the version bump publishes inside its own script — which also
+  closes a gap, because a separate `INCR` and `PUBLISH` let another instance
+  interleave and deliver events with versions out of order, exactly the frames
+  the client's guard silently drops.
 
 If Redis is configured but unreachable, the app fails loudly instead of quietly
 falling back to the in-process store. A silent downgrade would keep it serving
@@ -276,14 +299,39 @@ because an overlay you can't trust is worse than no overlay:
 ## Tests
 
 ```bash
-npm test        # 26 unit tests
-npm run verify  # 45 end-to-end checks against a production build
+npm test           # 33 tests (the Redis suite skips)
+npm run verify     # 45 end-to-end checks against a production build
+npm run check:redis # preflight an instance before pointing the app at it
+
+# with a Redis instance, the same store contract runs against both drivers
+docker run -p 6379:6379 redis:7
+REDIS_URL=redis://127.0.0.1:6379/9 npm test     # 49 tests
 ```
 
-The unit tests cover the store and the queue tokens. The ones worth reading
-assert that a hundred concurrent buyers racing for one seat produce exactly one
-winner, that a six-seat order is all-or-nothing, that a hold can't be extended
-twice, and that one buyer can't release another buyer's seat.
+[`scripts/check-redis.mjs`](scripts/check-redis.mjs) is worth a mention: it
+checks that a candidate Redis can do the things this app actually needs — Lua,
+multi-key scripts, millisecond expiry, `SET NX`, pub/sub — rather than just
+answering `PING`. Managed free tiers do restrict some of those, and finding out
+from a seat map that quietly stops updating is worse than finding out here. It
+prints host and port but never the password.
+
+The centrepiece is [`tests/store-contract.ts`](tests/store-contract.ts): one set
+of assertions, run twice, once per driver. That's deliberate. The two drivers
+claim to be interchangeable, and testing only the one that ships by default
+would prove the interface compiles, not that the two agree.
+
+The assertions worth reading: a hundred concurrent buyers racing for one seat
+produce exactly one winner, a six-seat order is all-or-nothing, adding a seat
+doesn't restart your hold window, a hold can't be extended twice, and one buyer
+can't release another buyer's seat. All of them pass against real Redis 7 as
+well as the in-process map.
+
+There's also a test that reads `proxy.ts` as text and fails if its list of
+queued shows has drifted from the catalogue. Proxy has to stay self-contained
+(the docs are explicit that it may be deployed away from the server bundle), so
+it carries its own copy of the HMAC logic and its own slug list. Duplicated
+code that must agree is duplicated code that will eventually disagree, so it's
+pinned by a test.
 
 There's also a test that reads `proxy.ts` as text and fails if its list of
 queued shows has drifted from the catalogue. Proxy has to stay self-contained
@@ -330,6 +378,23 @@ Writing these down mostly for the next person, including future me.
 - **Don't rebuild while `next start` is running.** Obvious in hindsight. The
   server keeps serving HTML that references chunk hashes that no longer exist,
   everything 404s, and nothing hydrates.
+- **An exception inside a Suspense boundary can pass your tests.** The seed
+  generator threw for the draft event — it walked past the end of its candidate
+  list whenever the target was a nearly-empty hall. Because the throw happened
+  inside a boundary, the page still rendered its shell, my end-to-end
+  assertions were on shell text, and everything went green while the seat grid
+  silently never arrived. Fixed, and there's now a
+  [seed test](tests/seed.test.ts) that asserts the shape of the output for every
+  configured event rather than just "didn't throw".
+- **TypeScript parameter properties break type-stripping.** `constructor(private
+  pub: Redis)` is one of the few TS features needing real emit rather than type
+  erasure. SWC compiles it happily, so the app never noticed — but Node's
+  `--experimental-strip-types` refused to load the file, which meant the Redis
+  driver couldn't be tested at all. Plain field assignment instead.
+- **Test against something that persists.** The e2e suite asserted that a second
+  order from the same address is refused, using a hard-coded email. That passes
+  exactly once against any store with a memory. The in-process driver forgets
+  between runs and hid it; Redis didn't.
 
 ---
 
@@ -361,13 +426,55 @@ Deliberate limits, so nobody has to go looking:
 
 ---
 
+## Deploying
+
+Four environment variables, and one of them is not optional the moment there is
+more than one instance.
+
+| Variable | Value |
+| --- | --- |
+| `REDIS_URL` | `redis://default:PASSWORD@host:port` (`rediss://` if the provider uses TLS) |
+| `QUEUE_SECRET` | `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` |
+| `DRAFT_SECRET` | same again, a different value |
+| `NEXT_PUBLIC_SITE_URL` | the deployed origin, so OG image URLs resolve absolutely |
+
+**On serverless, `REDIS_URL` is required, not a nicety.** The in-process driver
+is correct only while there is one process. On Vercel or any other
+lambda-per-request platform each instance gets its own `Map`, two buyers routed
+to different instances can each be sold the same seat, and the SSE stream only
+ever sees mutations that happened on its own instance. The app will look
+completely fine and be quietly wrong. Check which store a deployment is
+actually using before believing it:
+
+```bash
+curl -s https://your-app/events/kaveh-mirzaei-quartet | grep -o '"driver\\":\\"[a-z]*'
+```
+
+That reads `redis` or `memory`, and it is the same value the render trace
+overlay shows in its footer.
+
+Two more things worth knowing before picking a host:
+
+- **SSE and short-lived functions do not mix.** The seat stream holds an open
+  connection with 25-second keepalives. Serverless execution caps cut it, and
+  the client reconnects in a loop; seats still sell correctly and the
+  ten-second resync backstop keeps the map converging, but the instant
+  cross-tab update degrades into polling. A long-running host (Railway, Render,
+  Fly, a container) is a better fit, and on a single such instance the
+  in-process driver is legitimate again.
+- **Don't ship the secret defaults.** `QUEUE_SECRET` and `DRAFT_SECRET` fall
+  back to `'dev-only-change-me'`. Leave them and anyone can forge a queue
+  admission or open your unpublished-event preview.
+
+---
+
 ## Configuration
 
-All optional. See [`.env.example`](.env.example).
+All optional for local development. See [`.env.example`](.env.example).
 
 | Variable | If you leave it unset |
 | --- | --- |
-| `REDIS_URL` | In-process store. Single instance only. |
+| `REDIS_URL` | In-process store. Single instance only. Set it to `redis://host:port/db` to run the shared-state driver. |
 | `QUEUE_SECRET` | A dev default is used for signing admissions. |
 | `DRAFT_SECRET` | A dev default is used for `/api/draft`. |
 | `STRIPE_SECRET_KEY` | The built-in test-card simulator is used. |
