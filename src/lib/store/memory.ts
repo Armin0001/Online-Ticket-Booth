@@ -388,6 +388,14 @@ class MemoryStore implements SeatStore {
   }
 
   async ready(): Promise<void> {}
+
+  async close(): Promise<void> {
+    if (this.sweeper) {
+      clearInterval(this.sweeper)
+      this.sweeper = null
+    }
+    this.listeners.clear()
+  }
 }
 
 /**

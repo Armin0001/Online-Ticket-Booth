@@ -129,6 +129,26 @@ redis.call('DEL', KEYS[3])
 return {1}
 `
 
+/**
+ * Bump the version and publish the event carrying it, in one call.
+ *
+ * Two reasons this is a script rather than an INCR followed by a PUBLISH.
+ * It halves the round trips on the hottest path in the app, and it closes a
+ * real gap: with two separate commands, another instance can INCR in between,
+ * and the two events then reach subscribers carrying versions in the wrong
+ * order - which is exactly what the client's `version <= state.version` guard
+ * throws away.
+ *
+ * KEYS[1] version counter. ARGV[1] channel, ARGV[2] event JSON without version.
+ */
+const BUMP_PUBLISH_LUA = `
+local version = redis.call('INCR', KEYS[1])
+local payload = cjson.decode(ARGV[2])
+payload.version = version
+redis.call('PUBLISH', ARGV[1], cjson.encode(payload))
+return version
+`
+
 /** KEYS[1] window, KEYS[2] session set, KEYS[3..] hold keys. ARGV[1] ttl ms. */
 const EXTEND_LUA = `
 local ttl = tonumber(ARGV[1])
@@ -158,10 +178,19 @@ class RedisStore implements SeatStore {
   private subscribed = new Set<string>()
   private seeding = new Map<string, Promise<void>>()
 
-  constructor(
-    private pub: Redis,
-    private sub: Redis,
-  ) {
+  // Plain fields rather than TypeScript parameter properties. Parameter
+  // properties are one of the few TS features that require real emit rather
+  // than type erasure, so they cannot be loaded by anything that only strips
+  // types - including Node's own `--experimental-strip-types`, which is what
+  // the test runner uses. SWC compiles them happily, so the app never notices
+  // and only the tests break, which is the worst way to find out.
+  private pub: Redis
+  private sub: Redis
+
+  constructor(pub: Redis, sub: Redis) {
+    this.pub = pub
+    this.sub = sub
+
     this.sub.on('message', (ch: string, payload: string) => {
       const slug = ch.slice('otb:ev:'.length)
       const set = this.listeners.get(slug)
@@ -348,15 +377,31 @@ class RedisStore implements SeatStore {
     }
 
     const remaining = Number(raw[1] ?? HOLD_TTL_MS)
-    const version = await this.bump(slug)
-    await this.publish({
-      slug,
-      version,
-      changes: seatIds.map((seat) => ({ seat, state: 'held' as const })),
-      origin: sessionId,
-    })
 
-    const owned = await this.ownedSeats(slug, sessionId)
+    // Everything left to do in one round trip. Sequentially this was an INCR,
+    // a PUBLISH, an SMEMBERS and a GET - four waits on a hosted Redis, on the
+    // path a buyer takes every time they click a seat.
+    const tail = await this.pub
+      .pipeline()
+      .eval(
+        BUMP_PUBLISH_LUA,
+        1,
+        verKey(slug),
+        channel(slug),
+        JSON.stringify({
+          slug,
+          changes: seatIds.map((seat) => ({ seat, state: 'held' })),
+          origin: sessionId,
+        }),
+      )
+      .smembers(setKey(slug, sessionId))
+      .get(winKey(slug, sessionId))
+      .exec()
+
+    const owned = ((tail?.[1]?.[1] as string[]) ?? []).sort(
+      (a, b) => SEAT_IDS.indexOf(a) - SEAT_IDS.indexOf(b),
+    )
+
     return {
       ok: true,
       hold: {
@@ -364,7 +409,7 @@ class RedisStore implements SeatStore {
         sessionId,
         seatIds: owned,
         expiresAt: Date.now() + remaining,
-        extended: (await this.pub.get(winKey(slug, sessionId))) === '1',
+        extended: tail?.[2]?.[1] === '1',
       },
     }
   }
@@ -514,6 +559,12 @@ class RedisStore implements SeatStore {
 
   async ready(): Promise<void> {
     await this.pub.ping()
+  }
+
+  async close(): Promise<void> {
+    this.listeners.clear()
+    this.subscribed.clear()
+    await Promise.allSettled([this.pub.quit(), this.sub.quit()])
   }
 }
 

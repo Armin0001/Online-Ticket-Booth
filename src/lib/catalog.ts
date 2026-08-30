@@ -55,8 +55,19 @@ export function priceOf(tier: Tier) {
 /** Most seats a single order may hold. Enforced server-side, in the claim. */
 export const MAX_SEATS_PER_ORDER = 6
 
-/** How long a hold survives without payment. */
-export const HOLD_TTL_MS = 5 * 60 * 1000
+/**
+ * How long a hold survives without payment.
+ *
+ * Overridable, for two reasons: the store contract suite needs to watch a hold
+ * actually lapse without waiting five minutes, and a venue with a different
+ * box-office rule shouldn't need a code change. Guarded with a `typeof` check
+ * because this module is imported by Client Components too, where `process`
+ * may not exist.
+ */
+const ttlOverride =
+  typeof process !== 'undefined' ? process.env.OTB_HOLD_TTL_MS : undefined
+
+export const HOLD_TTL_MS = Number(ttlOverride ?? 5 * 60 * 1000)
 
 /**
  * Dates are 2026, matching the season label on the index. The artboard paired

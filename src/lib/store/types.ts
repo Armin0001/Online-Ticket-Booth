@@ -84,6 +84,7 @@ export interface SeatStore {
   /** Enforces one order per address per show. */
   findOrderByEmail(slug: string, email: string): Promise<Order | null>
   subscribe(slug: string, listener: (e: StoreEvent) => void): () => void
-  /** Wall-clock ms remaining before the next seeded hold lapses; test hook. */
   ready(): Promise<void>
+  /** Release connections and timers. Used by tests and graceful shutdown. */
+  close(): Promise<void>
 }

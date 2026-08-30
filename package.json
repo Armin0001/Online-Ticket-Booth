@@ -9,7 +9,9 @@
     "start": "next start",
     "test": "node --experimental-strip-types --import ./tests/register.mjs --test \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "verify": "node scripts/verify.mjs"
+    "verify": "node scripts/verify.mjs",
+    "test:redis": "node --experimental-strip-types --import ./tests/register.mjs --test tests/store.redis.test.ts",
+    "check:redis": "node scripts/check-redis.mjs"
   },
   "dependencies": {
     "ioredis": "^6.0.0",
