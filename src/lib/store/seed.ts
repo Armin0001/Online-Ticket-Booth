@@ -14,6 +14,8 @@
 import { SEATS } from '../venue'
 import type { SeatState } from './types'
 
+type Rolled = { id: string; i: number; num: number; st: SeatState }
+
 export type SeedPlan = {
   /** seatId -> opening state */
   states: Map<string, SeatState>
@@ -38,7 +40,7 @@ export function seedPlan(opts: {
   const states = new Map<string, SeatState>()
 
   // Pass 1: the design's row-weighted sold/held distribution.
-  const rolled: { id: string; i: number; num: number; st: SeatState }[] = []
+  const rolled: Rolled[] = []
   for (const s of SEATS) {
     const i = s.rowIndex
     const soldP = i < 8 ? 0.6 : i < 12 ? 0.55 : i < 17 ? 0.52 : 0.48
@@ -47,22 +49,40 @@ export function seedPlan(opts: {
     rolled.push({ id: s.id, i, num: s.num, st })
   }
 
-  // Pass 2: pull the available count to exactly the target, back to front, so
-  // the seats that survive are the ones furthest from the stage.
+  // Pass 2: pull the available count to the target.
+  //
+  // Note the bounds. The naive version of this walks a fixed distance into a
+  // list of sold seats and falls off the end as soon as the target is higher
+  // than the number of sold seats - which is exactly what a nearly-empty hall
+  // looks like. Every loop below is bounded by what actually exists.
+  const target = Math.min(Math.max(opts.targetAvailable, 0), rolled.length)
+  const frontFirst = (a: Rolled, b: Rolled) => a.i - b.i || a.num - b.num
+  const backFirst = (a: Rolled, b: Rolled) => b.i - a.i || b.num - a.num
+
   const avail = rolled.filter((s) => s.st === 'available')
-  if (avail.length > opts.targetAvailable) {
-    avail.sort((a, b) => a.i - b.i || a.num - b.num)
-    for (let k = 0; k < avail.length - opts.targetAvailable; k++) avail[k]!.st = 'sold'
-  } else {
-    const sold = rolled
-      .filter((s) => s.st === 'sold')
-      .sort((a, b) => b.i - a.i || b.num - a.num)
-    for (let k = 0; k < opts.targetAvailable - avail.length; k++) sold[k]!.st = 'available'
+
+  if (avail.length > target) {
+    // Too many free. Sell from the front, so the seats left are the ones
+    // furthest from the stage - which is how a hall really empties.
+    avail.sort(frontFirst)
+    for (let k = 0; k < avail.length - target; k++) avail[k]!.st = 'sold'
+  } else if (avail.length < target) {
+    // Not enough free. Release from the back forwards, taking sold seats first
+    // and falling back to held ones, because a held seat is the cheaper thing
+    // to give up. There may not be enough of either, and that is fine: the
+    // target is a target, not a guarantee.
+    const pool = [
+      ...rolled.filter((s) => s.st === 'sold').sort(backFirst),
+      ...rolled.filter((s) => s.st === 'held').sort(backFirst),
+    ]
+    const releasing = Math.min(target - avail.length, pool.length)
+    for (let k = 0; k < releasing; k++) pool[k]!.st = 'available'
   }
 
   // Pass 3: cap concurrent holds by other buyers.
   const held = rolled.filter((s) => s.st === 'held')
-  for (let k = opts.targetHeld; k < held.length; k++) held[k]!.st = 'sold'
+  const heldCap = Math.max(opts.targetHeld, 0)
+  for (let k = heldCap; k < held.length; k++) held[k]!.st = 'sold'
 
   const holdTtl = new Map<string, number>()
   for (const s of rolled) {
